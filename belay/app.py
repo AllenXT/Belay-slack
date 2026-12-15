@@ -5,9 +5,14 @@ import os
 from flask import *
 from flask_cors import CORS
 
+import anthropic
+
+from ai import llm, retrieval, visits
+
 app = Flask(__name__, static_folder='build', static_url_path='/')
 app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 app.config['TEMPLATES_AUTO_RELOAD'] = True
+app.config.setdefault('DATABASE', os.environ.get('BELAY_DATABASE', 'db/belay.sqlite3'))
 
 # CORS Cross-Origin
 CORS(app, resources={r"/api/*": {"origins": "*"}})
@@ -45,11 +50,22 @@ def get_db():
     db = getattr(g, '_database', None)
 
     if db is None:
-        db = g._database = sqlite3.connect('db/belay.sqlite3')
+        db = g._database = sqlite3.connect(app.config['DATABASE'])
         db.execute('PRAGMA foreign_keys = ON;')
         db.row_factory = sqlite3.Row
+        init_ai_schema_once(db)
         setattr(g, '_database', db)
     return db
+
+_ai_schema_ready = set()
+
+def init_ai_schema_once(db):
+    # once per database file per process: creates the AI tables and indexes
+    # messages that were written before the AI features existed
+    path = app.config['DATABASE']
+    if path not in _ai_schema_ready:
+        retrieval.init_ai_schema(db)
+        _ai_schema_ready.add(path)
 
 @app.teardown_appcontext
 def close_connection(exception):
@@ -398,6 +414,12 @@ def update_last_read(channel_id):
         return jsonify({'error': 'user not found'}), 404
     user_id = user['id']
    
+    # remember where the user was before this visit, for "Catch me up"
+    # (the client keeps posting for a channel it just deleted, so check it exists)
+    if query_db('select id from channels where id = ?', (channel_id,), one=True):
+        previous = query_db('select message_id from last_read_messages where user_id = ? and channel_id = ?', (user_id, channel_id), one=True)
+        visits.record_heartbeat(get_db(), user_id, channel_id, previous['message_id'] if previous else None)
+
     # find the latest message ID
     latest_message_id = query_db('select id from messages where channel_id = ? order by id DESC limit 1', (channel_id, ), one=True)
     if latest_message_id:
@@ -472,6 +494,149 @@ def get_unread_counts():
 #     return jsonify({'unread_count': unread_count[0]}), 200
 
 
+
+
+# AI features: Ask Belay (RAG Q&A) and Catch me up (summaries)
+
+CATCHUP_LIMIT = 300   # newest messages sent to the model for one catch-up
+RECENT_LIMIT = 50     # what "recent activity" means when nothing is new
+MAX_QUESTION_CHARS = 1000
+
+def current_user():
+    api_key = request.cookies.get('xiat_api_key')
+    return query_db('select * from users where api_key = ?', (api_key,), one=True)
+
+def ai_error_response(error):
+    if isinstance(error, llm.AIUnavailable):
+        return jsonify({'error': 'AI is not configured on this server: set ANTHROPIC_API_KEY and restart.'}), 503
+    if isinstance(error, llm.AIRefused):
+        return jsonify({'error': 'The assistant declined this request.'}), 422
+    if isinstance(error, llm.AIBadOutput):
+        return jsonify({'error': 'The assistant returned an unusable answer, please try again.'}), 502
+    app.logger.warning('Claude API error: %s', error)
+    return jsonify({'error': 'The assistant is unavailable right now, please try again.'}), 502
+
+AI_ERRORS = (llm.AIUnavailable, llm.AIRefused, llm.AIBadOutput, anthropic.APIError)
+
+def source_refs(messages):
+    # what the client needs to show a numbered source and jump to it
+    return [{
+        'n': n,
+        'message_id': m['id'],
+        'channel_id': m['channel_id'],
+        'channel_name': m['channel_name'],
+        # replies open in their parent's thread; top-level messages in their own
+        'thread_id': m['reply_to'] or m['id'],
+        'is_reply': m['reply_to'] is not None,
+        'username': m['username'],
+        'snippet': m['body'][:240],
+    } for n, m in enumerate(messages, start=1)]
+
+@app.route('/api/ai/status', methods=['GET'])
+@api_key_auth
+def ai_status():
+    return jsonify({
+        'model': llm.MODEL,
+        'retrieval': 'hybrid' if retrieval.get_embedder() else 'keyword',
+    }), 200
+
+@app.route('/api/ai/ask', methods=['POST'])
+@api_key_auth
+def ai_ask():
+    data = request.get_json(silent=True) or {}
+    question = (data.get('question') or '').strip()
+    if not question:
+        return jsonify({'error': 'Missing data'}), 400
+    if len(question) > MAX_QUESTION_CHARS:
+        return jsonify({'error': 'Question is too long'}), 400
+    channel_id = data.get('channel_id')
+    if channel_id is not None and not isinstance(channel_id, int):
+        return jsonify({'error': 'channel_id must be an integer'}), 400
+
+    hits, mode = retrieval.search(get_db(), question, channel_id=channel_id)
+    try:
+        result = llm.answer_question(question, hits)
+    except AI_ERRORS as e:
+        return ai_error_response(e)
+
+    refs = source_refs(hits)
+    return jsonify({
+        'answer': result['answer'],
+        'cited': result['cited'],
+        'sources': refs,
+        'retrieval': mode,
+    }), 200
+
+@app.route('/api/ai/channels/<int:channel_id>/catchup', methods=['POST'])
+@api_key_auth
+def ai_catchup(channel_id):
+    user = current_user()
+    channel = query_db('select * from channels where id = ?', (channel_id,), one=True)
+    if not channel:
+        return jsonify({'error': 'The channel does not exist'}), 404
+    db = get_db()
+
+    since = visits.read_before_visit(db, user['id'], channel_id)
+    new_count = db.execute('select count(*) from messages where channel_id = ? and id > ?',
+                           (channel_id, since)).fetchone()[0]
+    if new_count:
+        mode = 'since_last_visit'
+        ids = [r[0] for r in db.execute(
+            'select id from messages where channel_id = ? and id > ? order by id desc limit ?',
+            (channel_id, since, CATCHUP_LIMIT))]
+    else:
+        mode = 'recent'
+        ids = [r[0] for r in db.execute(
+            'select id from messages where channel_id = ? order by id desc limit ?',
+            (channel_id, RECENT_LIMIT))]
+    if not ids:
+        return jsonify({'mode': 'empty', 'message_count': 0}), 200
+
+    messages = retrieval.hydrate(db, sorted(ids))   # oldest first reads naturally
+    if mode == 'since_last_visit':
+        what = 'the {} messages posted in #{} since my last visit'.format(len(messages), channel['name'])
+    else:
+        what = 'the {} most recent messages in #{}'.format(len(messages), channel['name'])
+    try:
+        summary = llm.summarize(messages, what)
+    except AI_ERRORS as e:
+        return ai_error_response(e)
+
+    return jsonify({
+        'mode': mode,
+        'message_count': len(messages),
+        'total_new': new_count,          # > message_count when capped at CATCHUP_LIMIT
+        'summary': summary,
+        'sources': source_refs(messages),
+    }), 200
+
+@app.route('/api/ai/messages/<int:message_id>/summary', methods=['POST'])
+@api_key_auth
+def ai_thread_summary(message_id):
+    db = get_db()
+    root = db.execute('select id, reply_to from messages where id = ?', (message_id,)).fetchone()
+    if not root:
+        return jsonify({'error': 'The message does not exist'}), 404
+    root_id = root['reply_to'] or root['id']   # asked from a reply: summarise its thread
+    ids = [root_id] + [r[0] for r in db.execute(
+        'select id from messages where reply_to = ? order by id', (root_id,))]
+    if len(ids) == 1:
+        return jsonify({'mode': 'empty', 'message_count': 1}), 200
+
+    messages = retrieval.hydrate(db, ids)
+    what = 'this thread in #{}: the first message and its {} replies'.format(
+        messages[0]['channel_name'], len(messages) - 1)
+    try:
+        summary = llm.summarize(messages, what)
+    except AI_ERRORS as e:
+        return ai_error_response(e)
+
+    return jsonify({
+        'mode': 'thread',
+        'message_count': len(messages),
+        'summary': summary,
+        'sources': source_refs(messages),
+    }), 200
 
 
 if __name__ == '__main__':

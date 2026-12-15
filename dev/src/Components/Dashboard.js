@@ -7,6 +7,7 @@ import ReplySection from './ReplySection';
 import LeftSidebar from './LeftSidebar';
 import Profile from './Profile';
 import ConfirmModal from './ConfirmModal';
+import AskBelay from './AskBelay';
 import '../assets/App.css';
 
 const Dashboard = () => {
@@ -29,6 +30,12 @@ const Dashboard = () => {
     const [isNarrowScreen, setIsNarrowScreen] = useState(window.innerWidth < 768);
     // record last selected channel ID
     const [lastChannelId, setLastChannelId] = useState(null);
+    // Ask Belay panel: the question typed in the header and a counter that
+    // changes on every submit, so asking the same question twice re-runs it
+    const [isAskVisible, setIsAskVisible] = useState(false);
+    const [searchText, setSearchText] = useState('');
+    const [askQuestion, setAskQuestion] = useState('');
+    const [askId, setAskId] = useState(0);
 
     // useEffect to handle the change of narrow window
     useEffect(() => {
@@ -151,6 +158,24 @@ const Dashboard = () => {
         
     };
 
+    // submit the header box: open Ask Belay with that question
+    const handleAskSubmit = (e) => {
+        e.preventDefault();
+        setAskQuestion(searchText);
+        setAskId(id => id + 1);
+        setIsAskVisible(true);
+        setIsProfileVisible(false);
+    };
+
+    // open the thread that contains a cited message
+    const handleOpenSource = (source) => {
+        navigate(`/dashboard/channels/${source.channel_id}/replies/${source.thread_id}`);
+        setSelectedChannelId(source.channel_id);
+        setReplyToMessageId(source.thread_id);
+        setIsReplyVisible(true);
+        setActiveSection('reply');
+    };
+
     const handleRefreshChannelsClick = () => {
         setRefreshChannels(true);
         if(isReplyVisible) { setIsReplyVisible(false); }
@@ -186,8 +211,9 @@ const Dashboard = () => {
                     </svg>
                 </div>
                 <div className="d-flex align-items-center">
-                    <form className="w-100 me-3" role="search">
-                        <input type="search" className="form-control" placeholder="Search..." aria-label="Search" />
+                    <form className="w-100 me-3" role="search" onSubmit={handleAskSubmit}>
+                        <input type="search" className="form-control" placeholder="✨ Ask Belay about your chats..." aria-label="Ask Belay"
+                            value={searchText} onChange={(e) => setSearchText(e.target.value)} />
                     </form>   
                 </div>
                 <div>
@@ -206,14 +232,21 @@ const Dashboard = () => {
                 <Channels refreshChannels={refreshChannels} setRefreshChannels={setRefreshChannels} onChannelClick={handleChannelClick}/>
             </aside>
             <main className={`messages-board flex-grow-1 ${(!isNarrowScreen || activeSection === 'messages') ? 'active' : ''}`}>
-                <MessagesBoard channelId={selectedChannelId} onReplyClick={handleReplyClick} onRefreshChannelsClick={handleRefreshChannelsClick}/>
+                <MessagesBoard channelId={selectedChannelId} onReplyClick={handleReplyClick} onRefreshChannelsClick={handleRefreshChannelsClick} onOpenSource={handleOpenSource}/>
             </main>
             {isReplyVisible && (
                 <aside className={`reply-section dashboard ${(!isNarrowScreen || activeSection === 'reply') ? 'active' : ''}`}>
-                    <ReplySection messageId={replyToMessageId} onCloseClick={handleCloseClick}/>
+                    <ReplySection messageId={replyToMessageId} onCloseClick={handleCloseClick} onOpenSource={handleOpenSource}/>
                 </aside>
             )}
             
+            {isAskVisible && (
+                <aside className='ask-section dashboard'>
+                    <AskBelay question={askQuestion} askId={askId} channelId={selectedChannelId}
+                        onOpenSource={handleOpenSource} onCloseClick={() => setIsAskVisible(false)}/>
+                </aside>
+            )}
+
             {isProfileVisible && (
                 <aside className='profile-section dashboard'>
                     <Profile onCloseClick={handleCloseProfileClick}/>

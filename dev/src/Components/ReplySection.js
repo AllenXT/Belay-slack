@@ -1,13 +1,38 @@
 import React, { useCallback, useState, useEffect } from 'react';
 import axios from 'axios';
+import AISummary, { aiErrorMessage } from './AISummary';
 
-const ReplySection = ({ messageId, onCloseClick }) => {
+const ReplySection = ({ messageId, onCloseClick, onOpenSource }) => {
     // state to store the original message
     const [originalMessage, setOriginalMessage] = useState(null);
     // state to show all replies to the selected message
     const [replies, setReplies] = useState([]);
     // state to the post the new reply
     const [newReply, setNewReply] = useState('');
+    // AI summary of this thread
+    const [threadSummary, setThreadSummary] = useState(null);
+    const [summaryLoading, setSummaryLoading] = useState(false);
+    const [summaryError, setSummaryError] = useState('');
+
+    useEffect(() => {
+        setThreadSummary(null);
+        setSummaryError('');
+    }, [messageId]);
+
+    const handleSummarizeClick = () => {
+        setSummaryLoading(true);
+        setSummaryError('');
+        axios.post(`/api/ai/messages/${messageId}/summary`)
+        .then(response => {
+            if (response.data.mode === 'empty') {
+                setSummaryError('No replies to summarise yet.');
+            } else {
+                setThreadSummary(response.data);
+            }
+        })
+        .catch(error => setSummaryError(aiErrorMessage(error)))
+        .finally(() => setSummaryLoading(false));
+    };
 
     // fetch all replies
     const fetchReplies = useCallback(() => {
@@ -69,6 +94,9 @@ const ReplySection = ({ messageId, onCloseClick }) => {
         <div class="card">
             <div class="card-header d-flex justify-content-between align-items-center">
                 <span>Thread</span>
+                <button type="button" className="btn btn-sm btn-outline-primary ms-auto me-2" onClick={handleSummarizeClick} disabled={summaryLoading || replies.length === 0}>
+                    {summaryLoading ? 'Summarising…' : '✨ Summarize'}
+                </button>
                 <button type="button" class="close" aria-label="Close" onClick={() => onCloseClick()}>
                     <span aria-hidden="true">&times;</span>
                 </button>
@@ -76,6 +104,11 @@ const ReplySection = ({ messageId, onCloseClick }) => {
             
 
             <div class="container my-3">
+                {summaryError && <div className="alert alert-warning mb-3">{summaryError}</div>}
+                {threadSummary && (
+                    <AISummary title={`Thread summary (${threadSummary.message_count} messages)`} result={threadSummary}
+                        onOpenSource={onOpenSource} onClose={() => setThreadSummary(null)} />
+                )}
                 <div class="card">
                     {originalMessage && (
                         <div class="card-header bg-white">

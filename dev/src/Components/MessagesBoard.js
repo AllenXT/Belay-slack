@@ -3,9 +3,10 @@ import React, {useState, useEffect, useCallback} from 'react';
 import Message from './Message';
 import axios from 'axios';
 import ConfirmModal from './ConfirmModal';
+import AISummary, { aiErrorMessage } from './AISummary';
 import '../assets/App.css';
 
-const MessagesBoard = ({ channelId,  onReplyClick, onRefreshChannelsClick }) => {
+const MessagesBoard = ({ channelId,  onReplyClick, onRefreshChannelsClick, onOpenSource }) => {
     // state to store channel name
     const [channelName, setChannelName] = useState('');
     // button to edit the channel name
@@ -18,6 +19,37 @@ const MessagesBoard = ({ channelId,  onReplyClick, onRefreshChannelsClick }) => 
     const [messages, setMessages] = useState([]);
     // state to store user posted message
     const [newMessage, setNewMessage] = useState('');
+    // "Catch me up" summary of what was posted since the last visit
+    const [catchup, setCatchup] = useState(null);
+    const [catchupLoading, setCatchupLoading] = useState(false);
+    const [catchupError, setCatchupError] = useState('');
+
+    // a summary belongs to one channel
+    useEffect(() => {
+        setCatchup(null);
+        setCatchupError('');
+    }, [channelId]);
+
+    const handleCatchUpClick = () => {
+        setCatchupLoading(true);
+        setCatchupError('');
+        axios.post(`/api/ai/channels/${channelId}/catchup`)
+        .then(response => {
+            if (response.data.mode === 'empty') {
+                setCatchupError('Nothing to summarise yet.');
+            } else {
+                setCatchup(response.data);
+            }
+        })
+        .catch(error => setCatchupError(aiErrorMessage(error)))
+        .finally(() => setCatchupLoading(false));
+    };
+
+    const catchupTitle = (result) => {
+        if (result.mode === 'recent') return `Nothing new since your last visit. Recent activity (${result.message_count} messages)`;
+        const capped = result.total_new > result.message_count ? ` (latest ${result.message_count} of ${result.total_new})` : '';
+        return `Since your last visit: ${result.message_count} messages${capped}`;
+    };
 
     // fetch the messages for the corresponding channel
     const fetchMessages = useCallback(() => {
@@ -149,7 +181,12 @@ const MessagesBoard = ({ channelId,  onReplyClick, onRefreshChannelsClick }) => 
                             </div>
                         )}
 
-                        <button className="btn btn-outline-danger" onClick={handleDeleteClick}>Delete</button>
+                        <div className="d-flex align-items-center">
+                            <button className="btn btn-outline-primary me-2" onClick={handleCatchUpClick} disabled={catchupLoading}>
+                                {catchupLoading ? 'Summarising…' : '✨ Catch me up'}
+                            </button>
+                            <button className="btn btn-outline-danger" onClick={handleDeleteClick}>Delete</button>
+                        </div>
                         {/* delete confirm window */}
                         <ConfirmModal
                             isOpen={showConfirm}
@@ -163,6 +200,12 @@ const MessagesBoard = ({ channelId,  onReplyClick, onRefreshChannelsClick }) => 
                         />
                         
                     </div>
+                    {/* AI catch-up summary */}
+                    {catchupError && <div className="alert alert-warning my-3">{catchupError}</div>}
+                    {catchup && (
+                        <AISummary title={catchupTitle(catchup)} result={catchup}
+                            onOpenSource={onOpenSource} onClose={() => setCatchup(null)} />
+                    )}
                     {/* messages content */}
 
                     {/* --------------------------------TEST--------------------------------------- */}
